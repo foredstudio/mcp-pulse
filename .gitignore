@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+*.jsonl
+*.prom
+.DS_Store
+.env
+.env.*

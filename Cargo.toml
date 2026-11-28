@@ -1,0 +1,33 @@
+[package]
+name = "mcp-pulse"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Lightweight, high-performance MCP (Model Context Protocol) security and observability stdio proxy"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/foredstudio/mcp-pulse"
+homepage = "https://github.com/foredstudio/mcp-pulse"
+documentation = "https://docs.rs/mcp-pulse"
+readme = "README.md"
+keywords = ["mcp", "model-context-protocol", "proxy", "security", "observability"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
