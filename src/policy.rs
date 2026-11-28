@@ -417,15 +417,11 @@ impl PolicyEngine {
                 return false;
             }
         }
-        if !self.allow_tools.is_empty()
-            && !self
+        self.allow_tools.is_empty()
+            || self
                 .allow_tools
                 .iter()
                 .any(|pattern| wildcard_match(pattern, tool_name))
-        {
-            return false;
-        }
-        true
     }
 
     /// Check raw message payload size against `max_payload_bytes`.
