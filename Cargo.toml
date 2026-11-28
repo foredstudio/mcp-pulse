@@ -1,9 +1,9 @@
 [package]
 name = "mcp-pulse"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-rust-version = "1.75"
-description = "Lightweight, high-performance MCP (Model Context Protocol) security and observability stdio proxy"
+rust-version = "1.80"
+description = "Lightweight, high-performance MCP (Model Context Protocol) security and observability proxy (stdio + Streamable HTTP/SSE)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/foredstudio/mcp-pulse"
 homepage = "https://github.com/foredstudio/mcp-pulse"
@@ -13,13 +13,19 @@ keywords = ["mcp", "model-context-protocol", "proxy", "security", "observability
 categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [dependencies]
+axum = "0.7"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+futures-util = "0.3"
+ratatui = "0.29"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

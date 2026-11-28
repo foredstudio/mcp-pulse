@@ -3,11 +3,11 @@
 [![CI](https://github.com/foredstudio/mcp-pulse/actions/workflows/ci.yml/badge.svg)](https://github.com/foredstudio/mcp-pulse/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/foredstudio/mcp-pulse/badge)](https://scorecard.dev/viewer/?uri=github.com/foredstudio/mcp-pulse)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](Cargo.toml)
 
-**A lightweight, sub-millisecond Rust security and observability `stdio` proxy for Model Context Protocol (MCP) servers.**
+**A lightweight, sub-millisecond Rust security and observability proxy for Model Context Protocol (MCP) `stdio` and Streamable HTTP/SSE servers.**
 
-Wrap any existing MCP server without changing a single line of its code to add declarative TOML access policies, automatic secret redaction, payload/rate limits, structured JSONL audit logs, and Prometheus metrics.
+Wrap any existing MCP server without changing a single line of its code to add declarative TOML access policies, interactive approval hooks, automatic secret redaction, OpenTelemetry (OTLP) tracing, a live `ratatui` TUI dashboard, and Prometheus metrics.
 
 ---
 
@@ -48,19 +48,19 @@ flowchart LR
 
 ## Features
 
-- **Transparent `stdio` JSON-RPC 2.0 Proxy (`wrap`):** Spawns any MCP server as a child process, streams newline-delimited JSON-RPC bidirectionally without breaking streaming, and forwards `stderr` untouched.
-- **Declarative TOML Policy Guard:**
+- **Transparent `stdio` & Streamable HTTP / SSE Proxies:**
+  - `mcp-pulse wrap` — spawns any `stdio` MCP server as a child process, streaming JSON-RPC 2.0 bidirectionally with `stderr` untouched.
+  - `mcp-pulse http` — runs a Streamable HTTP / SSE MCP reverse proxy (`POST`/`GET`/`DELETE`, `Mcp-Session-Id` preservation, real-time SSE `data:` secret redaction) with built-in `/healthz` and live `/metrics` Prometheus scrape endpoints.
+- **Declarative TOML Policy Guard & Approval Hooks:**
   - `mode = "enforce"` (blocks with valid JSON-RPC error `-32001` without dropping the session) or `mode = "audit"` (logs violations non-destructively).
   - Wildcard `allow_tools` / `deny_tools` (`fs_*`, `git_*`), `read_only = true` safety mode, and automatic **`tools/list` filtering** (`hide_denied_tools = true`) so LLMs never waste context tokens on forbidden tools.
-  - Regex argument inspection (`deny_arg_patterns`) scoped globally or per tool.
-  - Rolling 60-second `rate_limit_per_minute` and `max_payload_bytes` caps.
+  - **Interactive & Hook-Based Approvals (`require_approval_tools`):** Gate high-risk tools (e.g., `git_push`, `db_migrate`, `deploy_*`) via an external `approval_hook` script (receives `MCP_PULSE_TOOL`, `MCP_PULSE_ARGS`, and JSON on stdin) or an interactive `/dev/tty` prompt with fail-closed timeout (`-32004` on denial).
+  - Regex argument inspection (`deny_arg_patterns`), rolling 60-second `rate_limit_per_minute`, and `max_payload_bytes` caps.
 - **Bidirectional Secret Redaction (12 Built-In Detectors):** Scans MCP server responses (and optionally outgoing tool arguments via `redact_requests = true`) replacing matches with `[REDACTED:<TYPE>]` — covering AWS keys, Anthropic/OpenAI keys, GitHub tokens, Slack tokens, Stripe keys, Google API keys, database URLs with passwords, JWTs, PEM private keys, Bearer tokens, and custom regexes.
-- **Observability & CLI Tooling:**
-  - `mcp-pulse init` — generates a documented starter `policy.toml`.
-  - `mcp-pulse check policy.toml` — validates TOML syntax, regex compilation, numeric bounds, and allow/deny conflicts.
-  - `mcp-pulse stats audit.jsonl` — prints p50/p95/max latency, traffic volume, and per-tool breakdowns in `table`, `json`, or `prometheus` format.
-  - `mcp-pulse tail audit.jsonl --follow --status blocked` — live-streams filtered audit events during active agent sessions.
-  - `mcp-pulse snippet --name filesystem --config policy.toml -- npx -y @modelcontextprotocol/server-filesystem .` — prints ready-to-paste `claude_desktop_config.json` / `.mcp.json` JSON.
+- **OpenTelemetry (OTLP) Tracing & Live TUI:**
+  - **OTLP/HTTP JSON Span Export (`--otlp-endpoint` / `metrics.otlp_endpoint`):** Non-blocking background export of semantic MCP spans (`mcp.method`, `mcp.tool`, `mcp.status`, bytes, redaction counts) to Jaeger, Grafana Tempo, Honeycomb, or any OpenTelemetry Collector.
+  - **`mcp-pulse top <audit.jsonl>`:** Real-time `ratatui` terminal dashboard showing KPI counters, per-tool latency table, and color-coded scrollable audit stream (`j`/`k` scroll, `f` filter, `q` quit).
+  - **`mcp-pulse stats` / `tail` / `init` / `check` / `snippet`:** Full CLI ergonomics for policy generation, validation, live log tailing, and `claude_desktop_config.json` / `.mcp.json` snippet generation.
 
 ---
 
@@ -85,11 +85,20 @@ mcp-pulse init --output policy.toml
 mcp-pulse check policy.toml
 ```
 
-### 2. Wrap Any MCP Server
+### 2. Wrap a `stdio` MCP Server or Proxy Streamable HTTP / SSE
 
 ```bash
-mcp-pulse wrap --config policy.toml --audit-log audit.jsonl -- \
+# Wrap any stdio MCP server with OTLP tracing enabled
+mcp-pulse wrap --config policy.toml --audit-log audit.jsonl \
+  --otlp-endpoint http://127.0.0.1:4318/v1/traces -- \
   npx -y @modelcontextprotocol/server-filesystem /path/to/workspace
+
+# Or run as a Streamable HTTP / SSE reverse proxy (exposes /healthz and /metrics)
+mcp-pulse http --listen 127.0.0.1:8787 --upstream http://127.0.0.1:3000/mcp \
+  --config policy.toml --audit-log audit.jsonl
+
+# Launch the live terminal dashboard in another pane
+mcp-pulse top audit.jsonl
 ```
 
 ### 3. Integrate with Claude Desktop / Claude Code
@@ -187,11 +196,12 @@ Measured across 500 sequential JSON-RPC 2.0 `tools/call` round-trips over `stdio
 
 ## Roadmap
 
-- [ ] Streamable HTTP / SSE MCP transport proxy support
-- [ ] OpenTelemetry (OTLP) span export for distributed agent tracing
-- [ ] Live terminal TUI dashboard (`mcp-pulse top`)
-- [ ] Interactive approval hooks for high-risk tool invocations
+- [x] Streamable HTTP / SSE MCP transport proxy support (`v0.3.0`)
+- [x] OpenTelemetry (OTLP) span export for distributed agent tracing (`v0.3.0`)
+- [x] Live terminal TUI dashboard (`mcp-pulse top`) (`v0.3.0`)
+- [x] Interactive approval hooks for high-risk tool invocations (`v0.3.0`)
 - [ ] Publish crate to `crates.io`
+- [ ] Policy hot-reloading on `SIGHUP` / file change
 
 ---
 

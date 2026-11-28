@@ -9,6 +9,9 @@ deny_tools = ["*_drop_database", "*_force_push"]
 read_only = false
 max_payload_bytes = 2097152
 rate_limit_per_minute = 180
+require_approval_tools = ["git_push", "deploy_*"]
+approval_timeout_secs = 30
+# approval_hook = "/path/to/approve-tool.sh"
 
 [[policy.deny_arg_patterns]]
 name = "sensitive_env_file"
@@ -34,3 +37,5 @@ pattern = '\bsk_live_[A-Za-z0-9]{24,}\b'
 [metrics]
 audit_log = "claude-code-mcp-audit.jsonl"
 prometheus_file = "claude-code-mcp-metrics.prom"
+# otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+# otlp_service_name = "claude-code-mcp"

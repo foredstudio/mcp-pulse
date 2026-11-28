@@ -5,6 +5,15 @@ All notable changes to `mcp-pulse` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-29
+
+### Added
+- **Streamable HTTP / SSE MCP Transport Proxy (`mcp-pulse http`):** Full async reverse proxy supporting `POST`/`GET`/`DELETE`, `Mcp-Session-Id` propagation, `tools/list` policy filtering, real-time SSE `data:` secret redaction, `/healthz`, and live `/metrics` Prometheus scrape endpoint.
+- **OpenTelemetry (OTLP/HTTP JSON) Span Export (`--otlp-endpoint` / `metrics.otlp_endpoint`):** Non-blocking background exporter emitting spec-compliant OTLP `resourceSpans` with MCP semantic attributes (`mcp.method`, `mcp.tool`, `mcp.status`, payload bytes, redaction counts).
+- **Live Terminal TUI Dashboard (`mcp-pulse top <audit.jsonl>`):** Interactive `ratatui` dashboard with real-time KPI overview, per-tool latency breakdown table, and filterable/scrollable audit event stream (`j`/`k`, `f`, `q`).
+- **Interactive & Hook-Based Approval Workflow (`require_approval_tools`, `approval_hook`, `approval_timeout_secs`):** Gate high-risk tools via external approval scripts or interactive `/dev/tty` prompts with fail-closed timeout enforcement (`-32004` JSON-RPC error on denial).
+- Added unit tests for `approval`, `otlp`, and `tui` (`TestBackend`) plus end-to-end integration test suite (`tests/http_otlp_approval.rs`) covering HTTP/SSE proxy, live OTLP collector ingestion, and approval hooks.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
