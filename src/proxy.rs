@@ -11,12 +11,14 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+use crate::approval::{request_approval, ApprovalConfig, ApprovalOutcome};
 use crate::error::PulseError;
 use crate::metrics::{AuditEvent, AuditLogger, EventStatus, StatsSummary};
+use crate::otlp::OtlpExporter;
 use crate::policy::{PolicyConfig, PolicyDecision, PolicyEngine};
 use crate::protocol::{
     build_error_response, filter_tools_list_response, id_key, inspect_request, inspect_response,
-    parse_jsonrpc_line, ERR_PARSE,
+    parse_jsonrpc_line, ERR_APPROVAL_DENIED, ERR_PARSE,
 };
 use crate::redact::Redactor;
 
@@ -33,6 +35,8 @@ pub struct ProxyOptions {
     pub audit_log_override: Option<PathBuf>,
     /// Optional override for the Prometheus textfile output path.
     pub prometheus_out_override: Option<PathBuf>,
+    /// Optional override for the OTLP/HTTP JSON traces endpoint URL.
+    pub otlp_endpoint_override: Option<String>,
 }
 
 struct InFlight {
@@ -46,11 +50,15 @@ struct InFlight {
 struct SharedState {
     in_flight: HashMap<String, InFlight>,
     audit_logger: Option<AuditLogger>,
+    otlp: Option<OtlpExporter>,
     events: Vec<AuditEvent>,
 }
 
 impl SharedState {
     fn record_event(&mut self, event: AuditEvent) {
+        if let Some(exporter) = &self.otlp {
+            exporter.record(&event);
+        }
         if let Some(logger) = &mut self.audit_logger {
             if let Err(err) = logger.write_event(&event) {
                 warn!("failed to write audit log entry: {err}");
@@ -83,9 +91,32 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
         None => None,
     };
 
+    let otlp_endpoint = options
+        .otlp_endpoint_override
+        .or_else(|| options.config.metrics.otlp_endpoint.clone());
+    let otlp_service = options
+        .config
+        .metrics
+        .otlp_service_name
+        .clone()
+        .unwrap_or_else(|| "mcp-pulse".to_owned());
+    let (otlp, otlp_handle) = match otlp_endpoint {
+        Some(ep) => {
+            let (exp, h) = OtlpExporter::spawn(ep, otlp_service);
+            (Some(exp), Some(h))
+        }
+        None => (None, None),
+    };
+
+    let approval_cfg = Arc::new(ApprovalConfig {
+        hook: options.config.policy.approval_hook.clone(),
+        timeout_secs: options.config.policy.approval_timeout_secs.unwrap_or(30),
+    });
+
     let shared = Arc::new(Mutex::new(SharedState {
         in_flight: HashMap::new(),
         audit_logger,
+        otlp,
         events: Vec::new(),
     }));
 
@@ -114,6 +145,7 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
     // Task A: Client stdin -> PolicyGuard -> (optional Request Redactor) -> Child stdin
     let c2s_policy = Arc::clone(&policy_engine);
     let c2s_redactor = Arc::clone(&redactor);
+    let c2s_approval = Arc::clone(&approval_cfg);
     let c2s_shared = Arc::clone(&shared);
     let c2s_client_out = Arc::clone(&client_stdout);
 
@@ -213,6 +245,48 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
                     }
                     PolicyDecision::AuditViolation { reason, rule } => {
                         audit_violation_reason = Some(format!("{rule}: {reason}"));
+                    }
+                }
+
+                // Interactive / hook approval check for high-risk tools
+                if let Some(tc) = &meta.tool_call {
+                    let needs_approval = {
+                        let guard = c2s_policy.lock().await;
+                        guard.requires_approval(&tc.name)
+                    };
+                    if needs_approval {
+                        if let ApprovalOutcome::Denied(reason) =
+                            request_approval(&c2s_approval, &tc.name, &tc.arguments_json).await
+                        {
+                            let err_resp = build_error_response(
+                                meta.id.clone(),
+                                ERR_APPROVAL_DENIED,
+                                &reason,
+                                Some("require_approval_tools"),
+                            );
+                            let serialized = serde_json::to_string(&err_resp).unwrap_or_default();
+                            {
+                                let mut out = c2s_client_out.lock().await;
+                                let _ = out.write_all(serialized.as_bytes()).await;
+                                let _ = out.write_all(b"\n").await;
+                                let _ = out.flush().await;
+                            }
+                            let mut st = c2s_shared.lock().await;
+                            st.record_event(AuditEvent {
+                                timestamp: AuditEvent::now_rfc3339(),
+                                request_id: meta.id.as_ref().map(ToString::to_string),
+                                method: meta.method,
+                                tool: Some(tc.name.clone()),
+                                status: EventStatus::Blocked,
+                                latency_us: 0,
+                                request_bytes: trimmed.len(),
+                                response_bytes: serialized.len(),
+                                redaction_count: 0,
+                                redacted_rules: Vec::new(),
+                                reason: Some(reason),
+                            });
+                            continue;
+                        }
                     }
                 }
 
@@ -400,6 +474,15 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
                 source,
             }
         })?;
+    }
+
+    // Drop shared OTLP sender so background exporter flushes remaining spans before exit.
+    {
+        let mut st = shared.lock().await;
+        st.otlp = None;
+    }
+    if let Some(handle) = otlp_handle {
+        let _ = handle.await;
     }
 
     Ok(exit_status.code().unwrap_or(0))
