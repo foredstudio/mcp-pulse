@@ -20,6 +20,19 @@ for raw in sys.stdin:
         continue
     if method == "initialize":
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    {"name": "fs_read", "description": "Read file"},
+                    {"name": "fs_delete", "description": "Delete file"},
+                    {"name": "shell_exec", "description": "Run shell"},
+                    {"name": "leak_secrets", "description": "Test secret leak"}
+                ]
+            }
+        }
     elif method == "tools/call":
         params = msg.get("params", {})
         name = params.get("name", "")
@@ -223,4 +236,135 @@ fn cli_init_and_check_commands_work() {
     assert!(check_out.status.success());
     let stdout = String::from_utf8(check_out.stdout).expect("utf8");
     assert!(stdout.contains("OK:"));
+
+    let snippet_out = Command::new(bin_path())
+        .args([
+            "snippet",
+            "--name",
+            "filesystem",
+            "--config",
+            "policy.toml",
+            "--",
+            "npx",
+            "-y",
+            "@modelcontextprotocol/server-filesystem",
+            ".",
+        ])
+        .output()
+        .expect("run snippet");
+    assert!(snippet_out.status.success());
+    let snippet_json: Value =
+        serde_json::from_slice(&snippet_out.stdout).expect("valid snippet json");
+    assert_eq!(
+        snippet_json["mcpServers"]["filesystem"]["command"],
+        "mcp-pulse"
+    );
+}
+
+#[test]
+fn tools_list_filtering_request_redaction_and_tail() {
+    let dir = TempDir::new().expect("tempdir");
+    let policy_path = dir.path().join("policy.toml");
+    let audit_path = dir.path().join("audit.jsonl");
+
+    std::fs::write(
+        &policy_path,
+        r#"
+[policy]
+mode = "enforce"
+allow_tools = ["fs_*", "leak_secrets"]
+deny_tools = ["fs_delete", "shell_*"]
+hide_denied_tools = true
+
+[redaction]
+enabled = true
+builtins = true
+redact_requests = true
+"#,
+    )
+    .expect("write policy");
+
+    let mut child = Command::new(bin_path())
+        .args([
+            "wrap",
+            "--config",
+            policy_path.to_str().expect("utf8"),
+            "--audit-log",
+            audit_path.to_str().expect("utf8"),
+            "--",
+            "python3",
+            "-u",
+            "-c",
+            MOCK_SERVER_PY,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-pulse");
+
+    let slack_tok = format!("{}-123456789012-abcdefghijkl", "xoxb");
+    let req_with_secret = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "fs_read",
+            "arguments": { "note": format!("token={slack_tok}") }
+        }
+    })
+    .to_string();
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#
+        )
+        .expect("write tools/list");
+        writeln!(stdin, "{req_with_secret}").expect("write req_with_secret");
+        stdin.flush().expect("flush");
+    }
+
+    let output = child.wait_with_output().expect("wait");
+    assert!(output.status.success());
+
+    let stdout_str = String::from_utf8(output.stdout).expect("utf8");
+    let responses: Vec<Value> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(responses.len(), 2);
+
+    // 1. tools/list must hide fs_delete and shell_exec
+    let list_resp = responses
+        .iter()
+        .find(|r| r["id"] == 1)
+        .expect("tools/list resp");
+    let tool_names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names, vec!["fs_read", "leak_secrets"]);
+
+    // 2. Request-side secret must have been redacted before reaching the mock server
+    let call_resp = responses.iter().find(|r| r["id"] == 2).expect("call resp");
+    let echoed = call_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    assert!(echoed.contains("[REDACTED:SLACK_TOKEN]"));
+    assert!(!echoed.contains(&slack_tok));
+
+    // 3. `mcp-pulse tail` renders compact lines cleanly
+    let tail_out = Command::new(bin_path())
+        .args(["tail", audit_path.to_str().expect("utf8")])
+        .output()
+        .expect("run tail");
+    assert!(tail_out.status.success());
+    let tail_str = String::from_utf8(tail_out.stdout).expect("utf8");
+    assert!(tail_str.contains("tools/list"));
+    assert!(tail_str.contains("fs_read"));
 }
