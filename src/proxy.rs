@@ -15,7 +15,8 @@ use crate::error::PulseError;
 use crate::metrics::{AuditEvent, AuditLogger, EventStatus, StatsSummary};
 use crate::policy::{PolicyConfig, PolicyDecision, PolicyEngine};
 use crate::protocol::{
-    build_error_response, id_key, inspect_request, inspect_response, parse_jsonrpc_line, ERR_PARSE,
+    build_error_response, filter_tools_list_response, id_key, inspect_request, inspect_response,
+    parse_jsonrpc_line, ERR_PARSE,
 };
 use crate::redact::Redactor;
 
@@ -110,8 +111,9 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
 
     let client_stdout = Arc::new(Mutex::new(tokio::io::stdout()));
 
-    // Task A: Client stdin -> PolicyGuard -> Child stdin
+    // Task A: Client stdin -> PolicyGuard -> (optional Request Redactor) -> Child stdin
     let c2s_policy = Arc::clone(&policy_engine);
+    let c2s_redactor = Arc::clone(&redactor);
     let c2s_shared = Arc::clone(&shared);
     let c2s_client_out = Arc::clone(&client_stdout);
 
@@ -135,7 +137,7 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
                 continue;
             }
 
-            let parsed = match parse_jsonrpc_line(trimmed) {
+            let mut parsed = match parse_jsonrpc_line(trimmed) {
                 Ok(v) => v,
                 Err(err) => {
                     warn!("malformed JSON from client: {err}");
@@ -229,7 +231,20 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
                 }
             }
 
-            if let Err(err) = child_stdin.write_all(trimmed.as_bytes()).await {
+            let outgoing_req = if c2s_redactor.redact_requests_enabled() {
+                let req_redaction = c2s_redactor.redact_value(&mut parsed);
+                if req_redaction.count > 0 {
+                    debug!(
+                        "redacted {} secret(s) from outgoing request",
+                        req_redaction.count
+                    );
+                }
+                serde_json::to_string(&parsed).unwrap_or_else(|_| trimmed.to_owned())
+            } else {
+                trimmed.to_owned()
+            };
+
+            if let Err(err) = child_stdin.write_all(outgoing_req.as_bytes()).await {
                 warn!("failed writing to child stdin: {err}");
                 break;
             }
@@ -247,7 +262,8 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
         drop(child_stdin);
     });
 
-    // Task B: Child stdout -> Secret Redactor -> Metrics -> Client stdout
+    // Task B: Child stdout -> tools/list Policy Filter -> Secret Redactor -> Metrics -> Client stdout
+    let s2c_policy = Arc::clone(&policy_engine);
     let s2c_redactor = Arc::clone(&redactor);
     let s2c_shared = Arc::clone(&shared);
     let s2c_client_out = Arc::clone(&client_stdout);
@@ -285,6 +301,27 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
                 }
             };
 
+            let resp_meta = inspect_response(&parsed);
+            let matched_req = if let Some(meta) = &resp_meta {
+                let key = id_key(&meta.id);
+                let mut st = s2c_shared.lock().await;
+                st.in_flight.remove(&key)
+            } else {
+                None
+            };
+
+            let mut hidden_tools_count = 0usize;
+            if let Some(req) = &matched_req {
+                if req.method == "tools/list" {
+                    let guard = s2c_policy.lock().await;
+                    if guard.should_hide_denied_tools() {
+                        hidden_tools_count = filter_tools_list_response(&mut parsed, |name| {
+                            guard.is_tool_permitted(name)
+                        });
+                    }
+                }
+            }
+
             let redaction = s2c_redactor.redact_value(&mut parsed);
             let outgoing = match serde_json::to_string(&parsed) {
                 Ok(s) => s,
@@ -294,40 +331,43 @@ pub async fn run_proxy(options: ProxyOptions) -> Result<i32, PulseError> {
                 }
             };
 
-            if let Some(resp_meta) = inspect_response(&parsed) {
-                let key = id_key(&resp_meta.id);
-                let mut st = s2c_shared.lock().await;
-                if let Some(req) = st.in_flight.remove(&key) {
-                    let latency_us = req.started_at.elapsed().as_micros() as u64;
-                    let (status, reason) = if resp_meta.is_error {
-                        (EventStatus::Error, resp_meta.error_message)
-                    } else if redaction.count > 0 {
-                        (
-                            EventStatus::Redacted,
-                            req.audit_violation.or_else(|| {
-                                Some(format!("redacted {} secret(s)", redaction.count))
-                            }),
-                        )
-                    } else if let Some(violation) = req.audit_violation {
-                        (EventStatus::AuditViolation, Some(violation))
-                    } else {
-                        (EventStatus::Allowed, None)
-                    };
+            if let (Some(resp_meta), Some(req)) = (resp_meta, matched_req) {
+                let latency_us = req.started_at.elapsed().as_micros() as u64;
+                let (status, reason) = if resp_meta.is_error {
+                    (EventStatus::Error, resp_meta.error_message)
+                } else if redaction.count > 0 {
+                    (
+                        EventStatus::Redacted,
+                        req.audit_violation
+                            .or_else(|| Some(format!("redacted {} secret(s)", redaction.count))),
+                    )
+                } else if let Some(violation) = req.audit_violation {
+                    (EventStatus::AuditViolation, Some(violation))
+                } else if hidden_tools_count > 0 {
+                    (
+                        EventStatus::Allowed,
+                        Some(format!(
+                            "filtered {hidden_tools_count} denied tool(s) from tools/list"
+                        )),
+                    )
+                } else {
+                    (EventStatus::Allowed, None)
+                };
 
-                    st.record_event(AuditEvent {
-                        timestamp: AuditEvent::now_rfc3339(),
-                        request_id: Some(resp_meta.id.to_string()),
-                        method: req.method,
-                        tool: req.tool,
-                        status,
-                        latency_us,
-                        request_bytes: req.request_bytes,
-                        response_bytes: outgoing.len(),
-                        redaction_count: redaction.count,
-                        redacted_rules: redaction.rules,
-                        reason,
-                    });
-                }
+                let mut st = s2c_shared.lock().await;
+                st.record_event(AuditEvent {
+                    timestamp: AuditEvent::now_rfc3339(),
+                    request_id: Some(resp_meta.id.to_string()),
+                    method: req.method,
+                    tool: req.tool,
+                    status,
+                    latency_us,
+                    request_bytes: req.request_bytes,
+                    response_bytes: outgoing.len(),
+                    redaction_count: redaction.count,
+                    redacted_rules: redaction.rules,
+                    reason,
+                });
             }
 
             let mut out = s2c_client_out.lock().await;

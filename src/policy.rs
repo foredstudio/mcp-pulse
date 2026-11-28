@@ -71,6 +71,9 @@ pub struct PolicySection {
     /// Convenience flag that denies common write/exec/mutating tool patterns.
     #[serde(default)]
     pub read_only: bool,
+    /// Hide denied/unallowed tools from `tools/list` responses so clients never see forbidden tools.
+    #[serde(default = "default_true")]
+    pub hide_denied_tools: bool,
     /// Maximum allowed JSON-RPC message size in bytes.
     #[serde(default)]
     pub max_payload_bytes: Option<usize>,
@@ -99,12 +102,15 @@ pub struct ArgPatternRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedactionSection {
-    /// Enable response secret redaction (default `true`).
+    /// Enable secret redaction (default `true`).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Enable built-in secret detectors (AWS, OpenAI, Anthropic, GitHub, JWT, PEM, Bearer).
+    /// Enable built-in secret detectors (AWS, Anthropic, OpenAI, GitHub, Slack, Stripe, Google, DB URLs, JWT, PEM, Bearer).
     #[serde(default = "default_true")]
     pub builtins: bool,
+    /// Also redact secrets in outgoing `tools/call` arguments before forwarding to the MCP server (default `false`).
+    #[serde(default)]
+    pub redact_requests: bool,
     /// Additional user-defined secret regex rules.
     #[serde(default)]
     pub custom_patterns: Vec<CustomRedactionRule>,
@@ -115,6 +121,7 @@ impl Default for RedactionSection {
         Self {
             enabled: true,
             builtins: true,
+            redact_requests: false,
             custom_patterns: Vec::new(),
         }
     }
@@ -293,6 +300,9 @@ deny_tools = [
 # Set to true to automatically block common mutating/destructive tool names.
 read_only = false
 
+# Strip denied/disallowed tools from `tools/list` responses to save LLM context tokens.
+hide_denied_tools = true
+
 # Maximum allowed JSON-RPC message payload in bytes (1 MiB default).
 max_payload_bytes = 1048576
 
@@ -315,8 +325,10 @@ pattern = '\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--f
 [redaction]
 # Scan and redact secrets from MCP server responses before they reach the LLM context.
 enabled = true
-# Built-in detectors: AWS keys, Anthropic/OpenAI keys, GitHub tokens, JWTs, PEM keys, Bearer tokens.
+# Built-in detectors: AWS, Anthropic, OpenAI, GitHub, Slack, Stripe, Google API, DB URLs, JWT, PEM, Bearer.
 builtins = true
+# Optionally redact secrets in outgoing tool arguments before sending to third-party MCP servers.
+redact_requests = false
 
 # Optional custom redaction patterns:
 # [[redaction.custom_patterns]]
@@ -344,6 +356,7 @@ pub struct PolicyEngine {
     allow_tools: Vec<String>,
     deny_tools: Vec<String>,
     read_only: bool,
+    hide_denied_tools: bool,
     max_payload_bytes: Option<usize>,
     rate_limit_per_minute: Option<u32>,
     arg_rules: Vec<CompiledArgRule>,
@@ -372,11 +385,47 @@ impl PolicyEngine {
             allow_tools: section.allow_tools.clone(),
             deny_tools: section.deny_tools.clone(),
             read_only: section.read_only,
+            hide_denied_tools: section.hide_denied_tools,
             max_payload_bytes: section.max_payload_bytes,
             rate_limit_per_minute: section.rate_limit_per_minute,
             arg_rules,
             call_timestamps: VecDeque::new(),
         })
+    }
+
+    /// Returns `true` when `tools/list` responses should hide tools denied by policy.
+    pub fn should_hide_denied_tools(&self) -> bool {
+        self.hide_denied_tools && self.mode == Mode::Enforce
+    }
+
+    /// Side-effect-free check of whether `tool_name` is permitted by `deny_tools`, `read_only`,
+    /// and `allow_tools` rules (used for filtering `tools/list` responses).
+    pub fn is_tool_permitted(&self, tool_name: &str) -> bool {
+        if self
+            .deny_tools
+            .iter()
+            .any(|pattern| wildcard_match(pattern, tool_name))
+        {
+            return false;
+        }
+        if self.read_only {
+            let lower = tool_name.to_ascii_lowercase();
+            if READ_ONLY_DENY_PATTERNS
+                .iter()
+                .any(|pattern| wildcard_match(pattern, &lower))
+            {
+                return false;
+            }
+        }
+        if !self.allow_tools.is_empty()
+            && !self
+                .allow_tools
+                .iter()
+                .any(|pattern| wildcard_match(pattern, tool_name))
+        {
+            return false;
+        }
+        true
     }
 
     /// Check raw message payload size against `max_payload_bytes`.

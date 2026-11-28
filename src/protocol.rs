@@ -128,6 +128,30 @@ pub fn build_error_response(
     })
 }
 
+/// Filter a `tools/list` JSON-RPC response in place, removing tools not permitted by policy.
+/// Returns the number of tools removed.
+pub fn filter_tools_list_response<F>(value: &mut Value, is_allowed: F) -> usize
+where
+    F: Fn(&str) -> bool,
+{
+    let Some(tools) = value
+        .get_mut("result")
+        .and_then(|r| r.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    else {
+        return 0;
+    };
+
+    let before = tools.len();
+    tools.retain(|item| {
+        item.get("name")
+            .and_then(Value::as_str)
+            .map(&is_allowed)
+            .unwrap_or(true)
+    });
+    before.saturating_sub(tools.len())
+}
+
 fn extract_tool_call(params: Option<&Value>) -> Option<ToolCallInfo> {
     let params_obj = params?.as_object()?;
     let name = params_obj.get("name")?.as_str()?.to_owned();
