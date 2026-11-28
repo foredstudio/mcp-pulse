@@ -83,6 +83,15 @@ pub struct PolicySection {
     /// Regex rules matched against serialized `tools/call` arguments.
     #[serde(default)]
     pub deny_arg_patterns: Vec<ArgPatternRule>,
+    /// Tool glob patterns requiring interactive or hook-based approval before execution.
+    #[serde(default)]
+    pub require_approval_tools: Vec<String>,
+    /// Optional external shell command/script invoked to approve high-risk tool calls.
+    #[serde(default)]
+    pub approval_hook: Option<String>,
+    /// Timeout in seconds for interactive/hook approval (defaults to 30s, fail-closed).
+    #[serde(default)]
+    pub approval_timeout_secs: Option<u64>,
 }
 
 /// Regex rule that blocks a tool call when its arguments match `pattern`.
@@ -147,6 +156,12 @@ pub struct MetricsSection {
     /// Optional path to write Prometheus textfile metrics on shutdown.
     #[serde(default)]
     pub prometheus_file: Option<String>,
+    /// Optional OpenTelemetry OTLP/HTTP JSON traces endpoint (e.g. `http://127.0.0.1:4318/v1/traces`).
+    #[serde(default)]
+    pub otlp_endpoint: Option<String>,
+    /// Service name reported in OTLP resource attributes (defaults to `"mcp-pulse"`).
+    #[serde(default)]
+    pub otlp_service_name: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -360,6 +375,7 @@ pub struct PolicyEngine {
     max_payload_bytes: Option<usize>,
     rate_limit_per_minute: Option<u32>,
     arg_rules: Vec<CompiledArgRule>,
+    require_approval_tools: Vec<String>,
     call_timestamps: VecDeque<Instant>,
 }
 
@@ -389,8 +405,18 @@ impl PolicyEngine {
             max_payload_bytes: section.max_payload_bytes,
             rate_limit_per_minute: section.rate_limit_per_minute,
             arg_rules,
+            require_approval_tools: section.require_approval_tools.clone(),
             call_timestamps: VecDeque::new(),
         })
+    }
+
+    /// Returns `true` when `tool_name` matches a `require_approval_tools` pattern in `enforce` mode.
+    pub fn requires_approval(&self, tool_name: &str) -> bool {
+        self.mode == Mode::Enforce
+            && self
+                .require_approval_tools
+                .iter()
+                .any(|pattern| wildcard_match(pattern, tool_name))
     }
 
     /// Returns `true` when `tools/list` responses should hide tools denied by policy.

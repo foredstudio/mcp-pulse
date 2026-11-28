@@ -10,6 +10,8 @@ pub const ERR_POLICY_DENIED: i64 = -32001;
 pub const ERR_RATE_LIMITED: i64 = -32002;
 /// Application error code returned when a payload exceeds `max_payload_bytes`.
 pub const ERR_PAYLOAD_TOO_LARGE: i64 = -32003;
+/// Application error code returned when an approval hook or TTY prompt denies a high-risk tool call.
+pub const ERR_APPROVAL_DENIED: i64 = -32004;
 
 /// Parsed metadata for an incoming JSON-RPC 2.0 request or notification.
 #[derive(Debug, Clone, PartialEq)]
