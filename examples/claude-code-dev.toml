@@ -1,0 +1,35 @@
+# Claude Code Developer Profile
+# Allows normal workspace development tools while blocking destructive commands,
+# credential file reads, and accidental secret leaks into LLM context.
+
+[policy]
+mode = "enforce"
+allow_tools = []
+deny_tools = ["*_drop_database", "*_force_push"]
+read_only = false
+max_payload_bytes = 2097152
+rate_limit_per_minute = 180
+
+[[policy.deny_arg_patterns]]
+name = "sensitive_env_file"
+pattern = '(?i)(^|[/\\"\s])\.env(\.local|\.production|\.staging|$|["\s])'
+
+[[policy.deny_arg_patterns]]
+name = "destructive_rm_rf"
+pattern = '\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force)\b'
+
+[[policy.deny_arg_patterns]]
+name = "curl_pipe_shell"
+pattern = 'curl\s+.*\|\s*(ba)?sh'
+
+[redaction]
+enabled = true
+builtins = true
+
+[[redaction.custom_patterns]]
+name = "STRIPE_LIVE_KEY"
+pattern = '\bsk_live_[A-Za-z0-9]{24,}\b'
+
+[metrics]
+audit_log = "claude-code-mcp-audit.jsonl"
+prometheus_file = "claude-code-mcp-metrics.prom"

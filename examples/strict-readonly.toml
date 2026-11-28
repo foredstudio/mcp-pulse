@@ -1,0 +1,29 @@
+# Strict Read-Only Policy Profile
+# Ideal for auditing, code review, or connecting untrusted/read-only MCP servers.
+
+[policy]
+mode = "enforce"
+read_only = true
+allow_tools = ["fs_read*", "fs_list*", "git_status", "git_log", "git_diff", "search_*"]
+deny_tools = ["shell_*", "exec_*", "bash*"]
+max_payload_bytes = 524288
+rate_limit_per_minute = 60
+
+[[policy.deny_arg_patterns]]
+name = "sensitive_env_file"
+pattern = '(?i)(^|[/\\"\s])\.env(\.|$|["\s])'
+
+[[policy.deny_arg_patterns]]
+name = "ssh_private_keys"
+pattern = '(/\.ssh/|id_rsa|id_ed25519|\.pem\b)'
+
+[[policy.deny_arg_patterns]]
+name = "system_credentials"
+pattern = '/etc/(shadow|gshadow|sudoers|passwd)'
+
+[redaction]
+enabled = true
+builtins = true
+
+[metrics]
+audit_log = "mcp-readonly-audit.jsonl"
