@@ -26,6 +26,7 @@ pub struct RedactionSummary {
 /// Compiled secret redaction engine.
 pub struct Redactor {
     enabled: bool,
+    redact_requests: bool,
     rules: Vec<RedactionRule>,
 }
 
@@ -65,8 +66,14 @@ impl Redactor {
 
         Ok(Self {
             enabled: cfg.enabled,
+            redact_requests: cfg.enabled && cfg.redact_requests,
             rules,
         })
+    }
+
+    /// Returns `true` when outgoing tool-call requests should also be scanned and redacted.
+    pub fn redact_requests_enabled(&self) -> bool {
+        self.redact_requests
     }
 
     /// Redact all string fields inside a `serde_json::Value` in place.
@@ -178,6 +185,26 @@ fn builtin_patterns() -> Vec<(&'static str, &'static str, &'static str)> {
             "[REDACTED:GITHUB_TOKEN]",
         ),
         (
+            "SLACK_TOKEN",
+            r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
+            "[REDACTED:SLACK_TOKEN]",
+        ),
+        (
+            "STRIPE_KEY",
+            r"\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,}\b",
+            "[REDACTED:STRIPE_KEY]",
+        ),
+        (
+            "GOOGLE_API_KEY",
+            r"\bAIza[0-9A-Za-z\-_]{35}\b",
+            "[REDACTED:GOOGLE_API_KEY]",
+        ),
+        (
+            "DATABASE_URL",
+            r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:\s/@\x22']+:)(?:[^@\s/\x22']+)(@)",
+            "${1}[REDACTED:DATABASE_PASSWORD]${2}",
+        ),
+        (
             "JWT",
             r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
             "[REDACTED:JWT]",
@@ -248,6 +275,7 @@ mod tests {
         let cfg = RedactionSection {
             enabled: true,
             builtins: false,
+            redact_requests: false,
             custom_patterns: vec![CustomRedactionRule {
                 name: "acme_secret".to_owned(),
                 pattern: r"acme_[0-9]{8}".to_owned(),
@@ -258,5 +286,25 @@ mod tests {
         assert_eq!(out, "token=[REDACTED:ACME_SECRET]");
         assert_eq!(summary.count, 1);
         assert_eq!(summary.rules, vec!["ACME_SECRET".to_owned()]);
+    }
+
+    #[test]
+    fn redacts_slack_stripe_google_and_database_urls() {
+        let redactor = Redactor::from_config(&RedactionSection::default()).expect("redactor");
+        let slack = format!("{}-123456789012-abcdefghijkl", "xoxb");
+        let stripe = format!("{}live_1234567890abcdefghijklMNOP", "sk_");
+        let gapi = format!("{}SyDaGmWKa4JsXZ-HjUFqIXFp01234567890", "AIza");
+        let db = "postgres://appuser:Sup3rS3cretPass@db.internal:5432/prod";
+
+        let input = format!("slack={slack} stripe={stripe} gapi={gapi} db={db}");
+        let (out, summary) = redactor.redact_str(&input);
+        assert_eq!(summary.count, 4);
+        assert!(out.contains("[REDACTED:SLACK_TOKEN]"));
+        assert!(out.contains("[REDACTED:STRIPE_KEY]"));
+        assert!(out.contains("[REDACTED:GOOGLE_API_KEY]"));
+        assert!(
+            out.contains("postgres://appuser:[REDACTED:DATABASE_PASSWORD]@db.internal:5432/prod")
+        );
+        assert!(!out.contains("Sup3rS3cretPass"));
     }
 }
