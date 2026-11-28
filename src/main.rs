@@ -1,11 +1,15 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use mcp_pulse::error::PulseError;
-use mcp_pulse::metrics::StatsSummary;
+use mcp_pulse::metrics::{AuditEvent, EventStatus, StatsSummary};
 use mcp_pulse::policy::{Mode, PolicyConfig};
 use mcp_pulse::proxy::{run_proxy, ProxyOptions};
 
@@ -71,6 +75,43 @@ enum Commands {
         #[arg(short, long, value_enum, default_value_t = StatsFormat::Table)]
         format: StatsFormat,
     },
+
+    /// Inspect or live-tail formatted events from a JSONL audit log.
+    Tail {
+        /// Path to JSONL audit log file.
+        audit_log: PathBuf,
+
+        /// Optional status filter.
+        #[arg(short, long, value_enum)]
+        status: Option<StatusFilter>,
+
+        /// Maximum number of recent matching lines to print initially.
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+
+        /// Continuously follow newly appended audit events.
+        #[arg(short, long)]
+        follow: bool,
+    },
+
+    /// Generate a ready-to-paste Claude Desktop / Claude Code MCP JSON config snippet.
+    Snippet {
+        /// Logical MCP server name in `mcpServers`.
+        #[arg(short, long, default_value = "my-mcp-server")]
+        name: String,
+
+        /// Path to policy.toml configuration file.
+        #[arg(short, long, default_value = "policy.toml")]
+        config: PathBuf,
+
+        /// Optional JSONL audit log path.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+
+        /// Command and arguments for the target MCP server (after `--`).
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        server_cmd: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -84,6 +125,28 @@ enum StatsFormat {
     Table,
     Json,
     Prometheus,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum StatusFilter {
+    Allowed,
+    Blocked,
+    Redacted,
+    AuditViolation,
+    Error,
+}
+
+impl StatusFilter {
+    fn matches(self, status: EventStatus) -> bool {
+        matches!(
+            (self, status),
+            (Self::Allowed, EventStatus::Allowed)
+                | (Self::Blocked, EventStatus::Blocked)
+                | (Self::Redacted, EventStatus::Redacted)
+                | (Self::AuditViolation, EventStatus::AuditViolation)
+                | (Self::Error, EventStatus::Error)
+        )
+    }
 }
 
 #[tokio::main]
@@ -205,6 +268,95 @@ async fn run(cli: Cli) -> Result<ExitCode, PulseError> {
                 StatsFormat::Json => println!("{}", serde_json::to_string_pretty(&summary)?),
                 StatsFormat::Prometheus => print!("{}", summary.to_prometheus()),
             }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Tail {
+            audit_log,
+            status,
+            limit,
+            follow,
+        } => {
+            let file = File::open(&audit_log).map_err(|source| PulseError::IoPath {
+                path: audit_log.clone(),
+                source,
+            })?;
+            let mut reader = BufReader::new(file);
+            let mut matched: Vec<String> = Vec::new();
+            let mut line = String::new();
+
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+                    if status.map_or(true, |f| f.matches(ev.status)) {
+                        matched.push(ev.format_compact_line());
+                    }
+                }
+            }
+
+            let start = matched.len().saturating_sub(limit);
+            for formatted in &matched[start..] {
+                println!("{formatted}");
+            }
+
+            if follow {
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        continue;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
+                        if status.map_or(true, |f| f.matches(ev.status)) {
+                            println!("{}", ev.format_compact_line());
+                        }
+                    }
+                }
+            }
+
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Snippet {
+            name,
+            config,
+            audit_log,
+            server_cmd,
+        } => {
+            let mut args = vec![
+                "wrap".to_owned(),
+                "--config".to_owned(),
+                config.display().to_string(),
+            ];
+            if let Some(audit) = audit_log {
+                args.push("--audit-log".to_owned());
+                args.push(audit.display().to_string());
+            }
+            args.push("--".to_owned());
+            args.extend(server_cmd);
+
+            let snippet = json!({
+                "mcpServers": {
+                    name: {
+                        "command": "mcp-pulse",
+                        "args": args
+                    }
+                }
+            });
+            println!("{}", serde_json::to_string_pretty(&snippet)?);
             Ok(ExitCode::SUCCESS)
         }
     }

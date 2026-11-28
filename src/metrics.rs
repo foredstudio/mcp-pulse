@@ -55,6 +55,33 @@ impl AuditEvent {
     pub fn now_rfc3339() -> String {
         Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
     }
+
+    /// Format a single audit event as a concise human-readable line for `mcp-pulse tail`.
+    pub fn format_compact_line(&self) -> String {
+        let status_tag = match self.status {
+            EventStatus::Allowed => "ALLOW  ",
+            EventStatus::Blocked => "BLOCK  ",
+            EventStatus::Redacted => "REDACT ",
+            EventStatus::AuditViolation => "AUDIT  ",
+            EventStatus::Error => "ERROR  ",
+        };
+        let target = self.tool.as_deref().unwrap_or(&self.method);
+        let latency_ms = self.latency_us as f64 / 1000.0;
+        let extra = match &self.reason {
+            Some(r) => format!(" | {r}"),
+            None => String::new(),
+        };
+        format!(
+            "{} [{}] {:<20} {:>7.2}ms  in={}B out={}B{}",
+            self.timestamp,
+            status_tag,
+            target,
+            latency_ms,
+            self.request_bytes,
+            self.response_bytes,
+            extra
+        )
+    }
 }
 
 /// Append-only JSONL audit writer.
