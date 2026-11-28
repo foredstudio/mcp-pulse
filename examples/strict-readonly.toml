@@ -4,6 +4,7 @@
 [policy]
 mode = "enforce"
 read_only = true
+hide_denied_tools = true
 allow_tools = ["fs_read*", "fs_list*", "git_status", "git_log", "git_diff", "search_*"]
 deny_tools = ["shell_*", "exec_*", "bash*"]
 max_payload_bytes = 524288

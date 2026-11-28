@@ -1,6 +1,6 @@
 [package]
 name = "mcp-pulse"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Lightweight, high-performance MCP (Model Context Protocol) security and observability stdio proxy"

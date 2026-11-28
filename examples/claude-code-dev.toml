@@ -25,6 +25,7 @@ pattern = 'curl\s+.*\|\s*(ba)?sh'
 [redaction]
 enabled = true
 builtins = true
+redact_requests = true
 
 [[redaction.custom_patterns]]
 name = "STRIPE_LIVE_KEY"

@@ -51,14 +51,16 @@ flowchart LR
 - **Transparent `stdio` JSON-RPC 2.0 Proxy (`wrap`):** Spawns any MCP server as a child process, streams newline-delimited JSON-RPC bidirectionally without breaking streaming, and forwards `stderr` untouched.
 - **Declarative TOML Policy Guard:**
   - `mode = "enforce"` (blocks with valid JSON-RPC error `-32001` without dropping the session) or `mode = "audit"` (logs violations non-destructively).
-  - Wildcard `allow_tools` / `deny_tools` (`fs_*`, `git_*`), plus a one-line `read_only = true` safety mode.
+  - Wildcard `allow_tools` / `deny_tools` (`fs_*`, `git_*`), `read_only = true` safety mode, and automatic **`tools/list` filtering** (`hide_denied_tools = true`) so LLMs never waste context tokens on forbidden tools.
   - Regex argument inspection (`deny_arg_patterns`) scoped globally or per tool.
   - Rolling 60-second `rate_limit_per_minute` and `max_payload_bytes` caps.
-- **Automatic Secret Redaction:** Scans all JSON string fields in MCP server responses before they reach the client, replacing matches with `[REDACTED:<TYPE>]` (AWS keys, Anthropic/OpenAI keys, GitHub tokens, JWTs, PEM private keys, Bearer tokens, and custom regexes).
+- **Bidirectional Secret Redaction (12 Built-In Detectors):** Scans MCP server responses (and optionally outgoing tool arguments via `redact_requests = true`) replacing matches with `[REDACTED:<TYPE>]` — covering AWS keys, Anthropic/OpenAI keys, GitHub tokens, Slack tokens, Stripe keys, Google API keys, database URLs with passwords, JWTs, PEM private keys, Bearer tokens, and custom regexes.
 - **Observability & CLI Tooling:**
   - `mcp-pulse init` — generates a documented starter `policy.toml`.
   - `mcp-pulse check policy.toml` — validates TOML syntax, regex compilation, numeric bounds, and allow/deny conflicts.
   - `mcp-pulse stats audit.jsonl` — prints p50/p95/max latency, traffic volume, and per-tool breakdowns in `table`, `json`, or `prometheus` format.
+  - `mcp-pulse tail audit.jsonl --follow --status blocked` — live-streams filtered audit events during active agent sessions.
+  - `mcp-pulse snippet --name filesystem --config policy.toml -- npx -y @modelcontextprotocol/server-filesystem .` — prints ready-to-paste `claude_desktop_config.json` / `.mcp.json` JSON.
 
 ---
 
